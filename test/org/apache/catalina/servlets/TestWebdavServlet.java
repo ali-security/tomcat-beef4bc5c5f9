@@ -19,6 +19,10 @@ package org.apache.catalina.servlets;
 import java.io.File;
 import java.io.IOException;
 import java.io.StringReader;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -283,6 +287,47 @@ public class TestWebdavServlet extends TomcatBaseTest {
         client.connect();
         client.processRequest(true);
         Assert.assertTrue(client.getResponseLine(), client.isResponse413());
+    }
+
+
+    /*
+     * COPY / MOVE must not copy content from the special paths (WEB-INF,
+     * META-INF) when access to them has not been enabled.
+     */
+    @Test
+    public void testCopySpecialPathSkipped() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File(getTemporaryDirectory(), "webdav-copy-special");
+        File webInf = new File(appDir, "WEB-INF");
+        Assert.assertTrue(webInf.mkdirs());
+        addDeleteOnTearDown(appDir);
+        Files.write(new File(webInf, "secret.txt").toPath(), "secret".getBytes(StandardCharsets.UTF_8));
+
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+
+        WebdavServlet servlet = new WebdavServlet();
+        Wrapper webdavServlet = Tomcat.addServlet(ctxt, "webdav", servlet);
+        webdavServlet.addInitParameter("readonly", "false");
+        webdavServlet.setLoadOnStartup(1);
+
+        ctxt.addServletMappingDecoded("/*", "webdav");
+        tomcat.start();
+
+        Method copyResource = WebdavServlet.class.getDeclaredMethod(
+                "copyResource", java.util.Map.class, String.class, String.class);
+        copyResource.setAccessible(true);
+
+        Map<String,Integer> errorList = new HashMap<>();
+        Object result = copyResource.invoke(servlet, errorList, "/WEB-INF", "/leaked-web-inf");
+        Assert.assertEquals(Boolean.TRUE, result);
+        Assert.assertTrue(errorList.isEmpty());
+
+        Assert.assertFalse(new File(appDir, "leaked-web-inf/secret.txt").exists());
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/leaked-web-inf/secret.txt", bc, null);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
     }
 
 

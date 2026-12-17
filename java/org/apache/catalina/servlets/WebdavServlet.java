@@ -1640,6 +1640,11 @@ public class WebdavServlet extends DefaultServlet {
             log("Copy: " + source + " To: " + dest);
         }
 
+        // Silently skip copying the special directories if access has been disabled.
+        if (isSpecialPath(source)) {
+            return true;
+        }
+
         WebResource sourceResource = resources.getResource(source);
 
         if (sourceResource.isDirectory()) {
