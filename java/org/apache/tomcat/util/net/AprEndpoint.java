@@ -92,6 +92,8 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
     private static final Log log = LogFactory.getLog(AprEndpoint.class);
     private static final Log logCertificate = LogFactory.getLog(AprEndpoint.class.getName() + ".certificate");
 
+    private static final ThreadLocal<SocketWrapperBase<Long>> localWrapper = new ThreadLocal<>();
+
     // ----------------------------------------------------------------- Fields
 
     /**
@@ -494,6 +496,10 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
 
     @Override
     public long getSslContext(String sniHostName) {
+        SocketWrapperBase<Long> socketWrapper = localWrapper.get();
+        if (socketWrapper != null) {
+            socketWrapper.setSniHostName(sniHostName);
+        }
         SSLHostConfig sslHostConfig = getSSLHostConfig(sniHostName);
         Long ctx = sslHostConfig.getOpenSslContext();
         if (ctx != null) {
@@ -672,6 +678,14 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
         }
 
         doCloseServerSocket();
+        if (sslContext != 0) {
+            // Remove the SNI call back mapping for the default SSL context before
+            // the context is freed. Otherwise an SSL context created later at the
+            // same address is mapped to this destroyed endpoint, which returns a
+            // freed SSL context to the native SNI call back.
+            SSLContext.unregisterDefault(Long.valueOf(sslContext));
+            sslContext = 0;
+        }
         destroySsl();
 
         // Close all APR memory pools and resources if initialised
@@ -734,6 +748,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
                 WriteLock wl = ((AprSocketWrapper) socketWrapper).getBlockingStatusWriteLock();
                 wl.lock();
                 try {
+                    localWrapper.set(socketWrapper);
                     if (SSLSocket.handshake(socket) != 0) {
                         if (log.isDebugEnabled()) {
                             log.debug(sm.getString("endpoint.err.handshake") + ": " + SSL.getLastError());
@@ -741,6 +756,7 @@ public class AprEndpoint extends AbstractEndpoint<Long,Long> implements SNICallB
                         return false;
                     }
                 } finally {
+                    localWrapper.set(null);
                     wl.unlock();
                 }
 

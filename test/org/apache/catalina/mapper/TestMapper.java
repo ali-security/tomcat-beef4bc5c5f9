@@ -282,6 +282,81 @@ public class TestMapper extends LoggingBaseTest {
         Assert.assertTrue(mappingData.redirectPath.isNull());
     }
 
+    private MappingData mapHost(Mapper hostMapper, String hostName) throws Exception {
+        MappingData mappingData = new MappingData();
+        MessageBytes host = MessageBytes.newInstance();
+        host.setString(hostName);
+        MessageBytes uri = MessageBytes.newInstance();
+        uri.setString("/foo/bar/bla/bobou/foo");
+        uri.toChars();
+        uri.getCharChunk().setLimit(-1);
+
+        hostMapper.map(host, uri, null, mappingData);
+
+        // The host name must not be modified by the mapping process
+        Assert.assertEquals(hostName, host.getCharChunk().toString());
+        Assert.assertEquals(hostName.length(), host.getCharChunk().getLength());
+
+        return mappingData;
+    }
+
+    @Test
+    public void testMapHostTrailingPeriod() throws Exception {
+        // Exact host match with a trailing period
+        MappingData mappingData = mapHost(mapper, "iowejoiejfoiew.");
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context3", mappingData.context.getName());
+        Assert.assertEquals("wrapper7", mappingData.wrapper.getName());
+
+        // Case insensitive host match with a trailing period
+        mappingData = mapHost(mapper, "IOWEJOIEJFOIEW.");
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context3", mappingData.context.getName());
+
+        // Host alias match with a trailing period
+        mappingData = mapHost(mapper, "iowejoiejfoiew_alias.");
+        Assert.assertEquals("blah7", mappingData.host.getName());
+        Assert.assertEquals("context3", mappingData.context.getName());
+
+        // Exact match for a host name containing a period
+        mappingData = mapHost(mapper, "qwerty.net.");
+        Assert.assertEquals("blah15", mappingData.host.getName());
+
+        // Wildcard host match with a trailing period
+        mappingData = mapHost(mapper, "foo.net.");
+        Assert.assertEquals("blah16", mappingData.host.getName());
+        Assert.assertEquals("context4", mappingData.context.getName());
+        Assert.assertEquals("context4-defaultWrapper", mappingData.wrapper.getName());
+
+        // Unknown host with a trailing period uses the default host
+        mappingData = mapHost(mapper, "unknown.");
+        Assert.assertEquals("blah3", mappingData.host.getName());
+
+        // Host name consisting of just a period uses the default host
+        mappingData = mapHost(mapper, ".");
+        Assert.assertEquals("blah3", mappingData.host.getName());
+    }
+
+    @Test
+    public void testMapHostTrailingPeriodNoDefaultHost() throws Exception {
+        Mapper noDefaultHostMapper = new Mapper();
+        noDefaultHostMapper.addHost("localhost", new String[0], createHost("blah1"));
+
+        MappingData mappingData = mapHost(noDefaultHostMapper, "localhost.");
+        Assert.assertEquals("blah1", mappingData.host.getName());
+
+        // No match and no default host. The host name must still be restored.
+        mappingData = mapHost(noDefaultHostMapper, "unknown.");
+        Assert.assertNull(mappingData.host);
+    }
+
+    @Test
+    public void testMapEmptyHost() throws Exception {
+        // An empty host name must not trigger an exception
+        MappingData mappingData = mapHost(mapper, "");
+        Assert.assertEquals("blah3", mappingData.host.getName());
+    }
+
     @Test
     public void testAddRemoveContextVersion() throws Exception {
         final String hostName = "iowejoiejfoiew";
