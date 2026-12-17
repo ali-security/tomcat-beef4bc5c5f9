@@ -31,6 +31,7 @@ import javax.servlet.http.Cookie;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
+import javax.servlet.http.HttpSession;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -55,6 +56,9 @@ import org.apache.tomcat.util.buf.ByteChunk;
  * encoding. Use of any other encoding is likely to lead to test failures.
  */
 public class TestRewriteValve extends TomcatBaseTest {
+
+    private static final String SESSION_MARKER = "|session=";
+
 
     @Test
     public void testNoRewrite() throws Exception {
@@ -1005,6 +1009,185 @@ public class TestRewriteValve extends TomcatBaseTest {
             }
         }
     }
+
+    /*
+     * CVE-2025-55668 - Session fixation in the rewrite valve.
+     *
+     * When the rewrite valve issues a redirect ([R] flag), the redirect Location
+     * must be passed through Response.encodeRedirectURL() so that, when the
+     * container is tracking the session via the URL (cookies not usable by the
+     * client), the session id is encoded into the Location as a ;jsessionid=
+     * path parameter rather than allowing an attacker-supplied session id to be
+     * silently reused across the redirect.
+     *
+     * This test drives a first request that creates a session (returning the id
+     * in the URL because the client does not accept cookies), then a second
+     * request to a rewrite [R] redirect rule carrying that session id as a URL
+     * path parameter. The redirect Location must contain the ;jsessionid= path
+     * parameter, proving the redirect went through encodeRedirectURL().
+     */
+    @Test
+    public void testRedirectEncodesSessionId() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("redirect", null);
+        // The default context supports both COOKIE and URL session tracking.
+        // Because the test client below does not return a session cookie, the
+        // session id must be tracked via the URL and therefore encoded into
+        // both generated URLs and redirect Location headers.
+
+        RewriteValve rewriteValve = new RewriteValve();
+        ctx.getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration("RewriteRule ^/from/a$ /to/b [R]");
+
+        Tomcat.addServlet(ctx, "session", new SessionCreatingServlet());
+        ctx.addServletMappingDecoded("/to/b", "session");
+
+        // Disable following of redirects so we can inspect the Location header
+        boolean originalValue = HttpURLConnection.getFollowRedirects();
+        HttpURLConnection.setFollowRedirects(false);
+        try {
+            tomcat.start();
+
+            // First request: create a session. Because the client does not send
+            // the session id back via a cookie, the response encodes it in the
+            // body via encodeURL().
+            ByteChunk res1 = new ByteChunk();
+            int rc1 = getUrl("http://localhost:" + getPort() + "/redirect/to/b", res1, null);
+            Assert.assertEquals(200, rc1);
+            res1.setCharset(StandardCharsets.UTF_8);
+            String body = res1.toString();
+            int idx = body.indexOf(";jsessionid=");
+            Assert.assertTrue("No session id encoded in first response: " + body, idx != -1);
+            String sessionId = body.substring(idx + ";jsessionid=".length()).trim();
+
+            // Second request: hit the [R] redirect rule carrying the session id
+            // as a URL path parameter. The redirect Location must be encoded
+            // with the session id, proving encodeRedirectURL() was applied.
+            ByteChunk res2 = new ByteChunk();
+            Map<String, List<String>> resHead = new HashMap<>();
+            int rc2 = methodUrl(
+                    "http://localhost:" + getPort() + "/redirect/from/a;jsessionid=" + sessionId,
+                    res2, DEFAULT_CLIENT_TIMEOUT_MS, null, resHead, "GET", false);
+            Assert.assertEquals(302, rc2);
+            List<String> locations = resHead.get("Location");
+            Assert.assertNotNull(locations);
+            Assert.assertFalse(locations.isEmpty());
+            String redirectURI = locations.get(0);
+            Assert.assertTrue("Redirect Location did not encode the session id: " + redirectURI,
+                    redirectURI.contains(";jsessionid=" + sessionId));
+        } finally {
+            HttpURLConnection.setFollowRedirects(originalValue);
+        }
+    }
+
+
+    private static class SessionCreatingServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            // Ensure a session exists so it can be encoded into subsequent URLs
+            req.getSession(true);
+            resp.setContentType("text/plain");
+            // Encode a URL so the client learns the session id when cookies are
+            // not in use (URL session tracking).
+            resp.getWriter().print(resp.encodeURL("/redirect/to/b"));
+        }
+    }
+
+
+    /*
+     * CVE-2025-55668 - Session fixation in the rewrite valve.
+     *
+     * When the rewrite valve rewrites a request internally, the request is
+     * re-mapped and re-processed. The session information obtained for the
+     * original request (including any session id supplied by the client in the
+     * request URI) must not be carried over to the rewritten request since the
+     * target may use a different session configuration. If it is carried over,
+     * an attacker can craft a URL carrying their own session id that, once the
+     * victim follows it, makes the victim interact with the rewrite target in
+     * the context of the attacker's session.
+     *
+     * This test uses a host level rewrite valve so the rewrite crosses from one
+     * context to another. The target context uses a different name for the
+     * session id which means the attacker supplied ";jsessionid=" path
+     * parameter is not a valid session id there. The session information
+     * therefore has to be discarded when the request is re-processed.
+     */
+    @Test
+    public void testRewriteDiscardsRequestedSessionId() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // Source context. The default session configuration is used so a
+        // session id provided as a ";jsessionid=" path parameter is accepted.
+        Context ctxA = tomcat.addContext("/sessionA", null);
+        Tomcat.addServlet(ctxA, "info", new SessionInfoServlet());
+        ctxA.addServletMappingDecoded("/*", "info");
+
+        // Target context. It uses a different name for the session id so the
+        // attacker supplied ";jsessionid=" path parameter is meaningless here.
+        Context ctxB = tomcat.addContext("/sessionB", null);
+        ctxB.setSessionCookieName("SESSIONIDB");
+        Tomcat.addServlet(ctxB, "info", new SessionInfoServlet());
+        ctxB.addServletMappingDecoded("/*", "info");
+
+        // The valve is added to the Host so the rewrite crosses contexts
+        RewriteValve rewriteValve = new RewriteValve();
+        tomcat.getHost().getPipeline().addValve(rewriteValve);
+        rewriteValve.setConfiguration("RewriteRule ^/sessionA/from/a$ /sessionB/to/b");
+
+        tomcat.start();
+
+        // The attacker creates a session in the target context and notes its id
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/sessionB/create?create=true", res,
+                null);
+        Assert.assertEquals(200, rc);
+        String attackerBody = res.toString();
+        String attackerSessionId =
+                attackerBody.substring(attackerBody.indexOf(SESSION_MARKER) + SESSION_MARKER.length());
+        Assert.assertFalse("No session created in the target context: " + attackerBody,
+                "null".equals(attackerSessionId));
+
+        // Confirm the crafted URL really does deliver the attacker's session id
+        // to the container when no rewrite takes place.
+        res = new ByteChunk();
+        rc = getUrl("http://localhost:" + getPort() + "/sessionA/other;jsessionid=" +
+                attackerSessionId, res, null);
+        Assert.assertEquals(200, rc);
+        Assert.assertEquals("requestedSessionId=" + attackerSessionId + SESSION_MARKER + "null",
+                res.toString());
+
+        // The attack. The victim follows the crafted URL which is rewritten to
+        // the target context. The attacker's session id must not be used there.
+        res = new ByteChunk();
+        rc = getUrl("http://localhost:" + getPort() + "/sessionA/from/a;jsessionid=" +
+                attackerSessionId, res, null);
+        Assert.assertEquals(200, rc);
+        Assert.assertEquals("requestedSessionId=null" + SESSION_MARKER + "null", res.toString());
+    }
+
+
+    private static class SessionInfoServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            if (req.getParameter("create") != null) {
+                req.getSession(true);
+            }
+            HttpSession session = req.getSession(false);
+            resp.setContentType("text/plain");
+            resp.getWriter().print("requestedSessionId=" + req.getRequestedSessionId() +
+                    SESSION_MARKER + (session == null ? "null" : session.getId()));
+        }
+    }
+
 
     private void doTestRedirect(String config, String request, String expectedURI, int expectedStatusCode)
             throws Exception {
