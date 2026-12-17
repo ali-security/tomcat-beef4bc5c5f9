@@ -17,6 +17,7 @@
 package org.apache.coyote.http2;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -62,6 +63,56 @@ public class TestHttp2Section_3_5 extends Http2TestBase {
             // This is expected on some platforms and depends on timing. Once
             // the server closes the connection the client may see an exception
             // when trying to read the GOAWAY frame.
+        }
+    }
+
+
+    /*
+     * The client preface is followed by an oversized frame of the wrong type rather than the required SETTINGS frame.
+     * The oversized frame must trigger a connection error. If the wrong frame type is reported first, the error is
+     * treated as a stream error and the server tries to read a payload larger than its read buffer which never
+     * completes.
+     */
+    @Test
+    public void testOversizedFrameInsteadOfSettings() throws Exception {
+        enableHttp2();
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+
+        int payloadSize = ConnectionSettingsBase.DEFAULT_MAX_FRAME_SIZE + 1;
+
+        byte[] frameHeader = new byte[9];
+        ByteUtil.setThreeBytes(frameHeader, 0, payloadSize);
+        frameHeader[3] = FrameType.HEADERS.getIdByte();
+        // No flags
+        ByteUtil.set31Bits(frameHeader, 5, 3);
+
+        // Valid preface start immediately followed by the oversized frame
+        os.write(Http2Parser.CLIENT_PREFACE_START);
+        os.write(frameHeader);
+        os.flush();
+        try {
+            os.write(new byte[payloadSize]);
+            os.flush();
+        } catch (IOException ioe) {
+            // Ignore. The server may have already closed the connection.
+        }
+
+        // The server must close the connection rather than continuing to try and read the oversized frame
+        try {
+            // Server settings followed by GOAWAY
+            while (!output.getTrace().contains("-Goaway-")) {
+                parser.readFrame();
+            }
+            Assert.assertTrue(output.getTrace(), output.getTrace().contains("0-Goaway-[1]-["));
+        } catch (SocketTimeoutException ste) {
+            Assert.fail("Server did not close the connection after receiving an oversized frame [" +
+                    output.getTrace() + "]");
+        } catch (IOException ioe) {
+            // Expected on some platforms and depends on timing. Once the server
+            // closes the connection the client may see an exception when
+            // trying to read the GOAWAY frame.
         }
     }
 }
