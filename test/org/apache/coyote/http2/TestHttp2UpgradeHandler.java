@@ -18,6 +18,8 @@ package org.apache.coyote.http2;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -216,5 +218,48 @@ public class TestHttp2UpgradeHandler extends Http2TestBase {
             headersPayload.clear();
             dataFramePayload.clear();
         }
+    }
+
+
+    @Test
+    public void testActiveConnectionCountAfterHeaderLimitStreamReset() throws Exception {
+
+        // Short keep-alive timeout so the test completes quickly
+        enableHttp2(200, false, 10000, 10000, 4000, 5000, 5000);
+        // Low header count limit so the request below triggers a stream reset
+        http2Protocol.setMaxHeaderCount(10);
+
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        // Request with more headers than permitted. The stream is reset while
+        // the headers are being processed.
+        List<Header> headers = new ArrayList<>();
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        for (int i = 0; i < 20; i++) {
+            headers.add(new Header("x-tomcattest" + i, "value" + i));
+        }
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(1024);
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+        writeFrame(frameHeader, headersPayload);
+
+        parser.readFrame();
+        Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+        output.clearTrace();
+
+        // There are no active streams so the keep-alive timeout must apply. If
+        // the reset stream is mis-counted, the active stream count no longer
+        // drops to zero, the connection timeout is disabled and the connection
+        // is never closed.
+        parser.readFrame();
+        Assert.assertEquals("0-Goaway-[1]-[0]-[null]", output.getTrace());
     }
 }

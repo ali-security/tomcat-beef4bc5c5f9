@@ -314,6 +314,73 @@ public class TestHttp2Section_5_1 extends Http2TestBase {
 
 
     @Test
+    public void testExceedMaxActiveStreams03() throws Exception {
+        // http2Connect() - modified
+        enableHttp2(1);
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+
+        // validateHttp2InitialResponse() - modified
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+        parser.readFrame();
+
+        Assert.assertEquals("0-Settings-[3]-[1]\n" + "0-Settings-End\n" + "0-Settings-Ack\n" +
+                "0-Ping-[0,0,0,0,0,0,0,1]\n" + getSimpleResponseTrace(1), output.getTrace());
+        output.clearTrace();
+
+        sendLargeGetRequest(3);
+
+        sendSimpleGetRequest(5);
+
+        // Default connection window size is 64k-1.
+        // Initial request will have used 8k leaving 56k-1.
+        // Stream window will be 64k-1.
+        // Expecting
+        // 1 * headers
+        // 56k-1 of body (7 * ~8k)
+        // 1 * error
+        // for a total of 9 frames (could be in any order)
+        for (int i = 0; i < 9; i++) {
+            parser.readFrame();
+        }
+
+        Assert.assertTrue(output.getTrace(),
+                output.getTrace().contains("5-RST-[" + Http2Error.REFUSED_STREAM.getCode() + "]"));
+        output.clearTrace();
+
+        // Stream 3 is still active. The refused stream must only be removed
+        // from the active stream count once so a further new stream must also
+        // be refused.
+        sendSimpleGetRequest(7);
+        parser.readFrame();
+        Assert.assertEquals("7-RST-[" + Http2Error.REFUSED_STREAM.getCode() + "]\n", output.getTrace());
+        output.clearTrace();
+
+        // Release the remaining body
+        sendWindowUpdate(0, (1 << 31) - 2);
+        // Allow for the ~8k still in the stream window
+        sendWindowUpdate(3, (1 << 31) - 8193);
+
+        // Read until the end of stream 3
+        while (!output.getTrace().contains("3-EndOfStream")) {
+            parser.readFrame();
+        }
+        output.clearTrace();
+
+        // Confirm another request can be sent once concurrency falls back below limit
+        sendSimpleGetRequest(9);
+        parser.readFrame();
+        parser.readFrame();
+        Assert.assertEquals(getSimpleResponseTrace(9), output.getTrace());
+    }
+
+
+    @Test
     public void testErrorOnWaitingStream01() throws Exception {
         LogManager.getLogManager().getLogger("org.apache.coyote.http2").setLevel(Level.ALL);
         try {
