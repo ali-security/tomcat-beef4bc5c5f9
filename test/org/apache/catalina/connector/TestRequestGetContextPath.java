@@ -253,6 +253,20 @@ public class TestRequestGetContextPath {
     }
 
 
+    /*
+     * A long run of adjacent slashes must not result in one candidate context path per slash.
+     */
+    @Test(timeout = 30000)
+    public void testGetContextPathManySlashes() {
+        StringBuilder slashes = new StringBuilder();
+        for (int i = 0; i < 100000; i++) {
+            slashes.append('/');
+        }
+        String prefix = "/foo" + slashes + "../examples";
+        doTestGetContextPath("/examples", prefix + "/async/async0", prefix);
+    }
+
+
     private static void doTestGetContextPath(String canonicalContextPath, String requestUri, String expected,
             String encodedSolidusHandling) {
         Connector connector = new Connector();
