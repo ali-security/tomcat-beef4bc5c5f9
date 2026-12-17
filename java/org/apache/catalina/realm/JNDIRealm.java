@@ -146,7 +146,7 @@ import org.ietf.jgss.GSSName;
  */
 public class JNDIRealm extends RealmBase {
 
-    private static final String AUTHENTICATION_NAME_GSSAPI = "GSSAPI";
+    private static final String AUTHENTICATION_NAME_SIMPLE = "simple";
 
 
     // ----------------------------------------------------- Instance Variables
@@ -1844,10 +1844,8 @@ public class JNDIRealm extends RealmBase {
         boolean validated = false;
         try {
             userCredentialsAdd(context, dn, credentials);
-            // Need to make sure GSSAPI SASL authentication is not used if configured
-            if (AUTHENTICATION_NAME_GSSAPI.equals(preservedEnvironment.get(Context.SECURITY_AUTHENTICATION))) {
-                context.removeFromEnvironment(Context.SECURITY_AUTHENTICATION);
-            }
+            // Check credentials by performing a simple bind
+            context.addToEnvironment(Context.SECURITY_AUTHENTICATION, AUTHENTICATION_NAME_SIMPLE);
             if (containerLog.isTraceEnabled()) {
                 containerLog.trace("  binding as " + dn);
             }
@@ -1858,7 +1856,7 @@ public class JNDIRealm extends RealmBase {
                 containerLog.trace("  bind attempt failed");
             }
         } finally {
-            // Restore GSSAPI SASL if previously configured
+            // Restore any previously configured authentication mechanism
             restoreEnvironmentParameter(context, Context.SECURITY_AUTHENTICATION, preservedEnvironment);
             userCredentialsRemove(context);
         }
