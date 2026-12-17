@@ -16,7 +16,9 @@
  */
 package org.apache.tomcat.util.net;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -287,7 +289,59 @@ public class TestAbstractEndpointSni {
     }
 
 
+    /**
+     * RFC 6066 does not allow a trailing period in the SNI host name. If it were
+     * accepted, "foobar." would match no SSLHostConfig, the TLS handshake would
+     * fall back to the default (unprotected) SSLHostConfig and the trailing period
+     * is then ignored when the SNI host name is compared with the protocol host
+     * name.
+     */
+    @Test
+    public void testTrailingPeriodSniFromClientHelloIsRejected() throws Exception {
+        doTestTrailingPeriodSniIsRejected("foobar");
+        doTestTrailingPeriodSniIsRejected("FooBar");
+    }
+
+
+    private static void doTestTrailingPeriodSniIsRejected(String hostName) throws Exception {
+        // JSSE does not allow a trailing period in an SNIHostName so generate the
+        // client hello with a place holder final character and then replace it
+        String placeHolderHostName = hostName + "x";
+        ByteBuffer clientHello = createClientHello(placeHolderHostName);
+        byte[] placeHolder = placeHolderHostName.getBytes(StandardCharsets.US_ASCII);
+        int replaced = 0;
+        for (int i = 0; i + placeHolder.length <= clientHello.position(); i++) {
+            boolean match = true;
+            for (int j = 0; j < placeHolder.length && match; j++) {
+                match = clientHello.get(i + j) == placeHolder[j];
+            }
+            if (match) {
+                clientHello.put(i + placeHolder.length - 1, (byte) '.');
+                replaced++;
+            }
+        }
+        Assert.assertEquals(1, replaced);
+
+        try {
+            new TLSClientHelloExtractor(clientHello);
+            Assert.fail("SNI host name [" + hostName + ".] with a trailing period was accepted");
+        } catch (IOException ioe) {
+            Assert.assertTrue(ioe.getCause() instanceof IllegalArgumentException);
+        }
+    }
+
+
     private static String extractSni(String hostName) throws Exception {
+        ByteBuffer clientHello = createClientHello(hostName);
+
+        // Buffer is in write mode as expected by the extractor
+        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(clientHello);
+        Assert.assertEquals(ExtractorResult.COMPLETE, extractor.getResult());
+        return extractor.getSNIValue();
+    }
+
+
+    private static ByteBuffer createClientHello(String hostName) throws Exception {
         SSLContext sslContext = SSLContext.getInstance("TLS");
         sslContext.init(null, null, null);
         SSLEngine sslEngine = sslContext.createSSLEngine(hostName, 443);
@@ -301,10 +355,6 @@ public class TestAbstractEndpointSni {
         sslEngine.beginHandshake();
         sslEngine.wrap(ByteBuffer.allocate(0), clientHello);
         sslEngine.closeOutbound();
-
-        // Buffer is in write mode as expected by the extractor
-        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(clientHello);
-        Assert.assertEquals(ExtractorResult.COMPLETE, extractor.getResult());
-        return extractor.getSNIValue();
+        return clientHello;
     }
 }
