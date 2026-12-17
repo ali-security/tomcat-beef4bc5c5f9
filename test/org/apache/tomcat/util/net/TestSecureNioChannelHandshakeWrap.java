@@ -19,11 +19,19 @@ package org.apache.tomcat.util.net;
 import java.io.Closeable;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousServerSocketChannel;
+import java.nio.channels.AsynchronousSocketChannel;
+import java.nio.channels.CompletionHandler;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLEngineResult;
@@ -48,23 +56,37 @@ import org.apache.tomcat.util.res.StringManager;
  * The SSLEngine is replaced by a stub that consumes network input and reports
  * NEED_WRAP, which reproduces the attack without a real TLS peer.
  * {@link SecureNioChannel} must wrap the handshake data immediately when it
- * can and must refuse to queue a second pending wrap. It must clear that
- * state when application data is wrapped and when the channel is recycled
- * (CVE-2026-93446).
+ * can and must refuse to queue a second pending wrap.
+ * {@link SecureNio2Channel} must cap the number of queued handshake wraps.
+ * Both must clear their state when application data is wrapped and when the
+ * channel is recycled (CVE-2026-93446).
  */
 public class TestSecureNioChannelHandshakeWrap {
 
     private static final StringManager sm = StringManager.getManager(SecureNioChannel.class);
 
+    // Mirrors SecureNio2Channel.HANDSHAKE_WRAP_QUEUE_LENGTH_LIMIT
+    private static final int NIO2_LIMIT = 100;
+
+    // Number of NEED_WRAP reports the attacker triggers in a single read
+    private static final int ATTACK_LENGTH = NIO2_LIMIT * 10;
+
     private ServerSocketChannel server;
     private SocketChannel client;
     private SocketChannel accepted;
+
+    private AsynchronousServerSocketChannel asyncServer;
+    private AsynchronousSocketChannel asyncClient;
+    private AsynchronousSocketChannel asyncAccepted;
 
     @After
     public void tearDown() {
         close(client);
         close(accepted);
         close(server);
+        close(asyncClient);
+        close(asyncAccepted);
+        close(asyncServer);
     }
 
 
@@ -216,6 +238,182 @@ public class TestSecureNioChannelHandshakeWrap {
         Assert.assertTrue(getNeedHandshakeWrap(channel));
     }
 
+
+    // ---- SecureNio2Channel (NIO2) -------------------------------------------
+
+    /**
+     * A single network read that triggers a flood of NEED_WRAP reports must
+     * fail once the limit is exceeded.
+     */
+    @Test
+    public void testNio2ReadThrottlesHandshakeWrapQueue() throws Exception {
+        SecureNio2Channel channel = createNio2Channel(ATTACK_LENGTH);
+
+        try {
+            channel.read(ByteBuffer.allocate(8192)).get();
+            Assert.fail("Expected an ExecutionException once the handshake wrap queue limit was exceeded");
+        } catch (ExecutionException ee) {
+            assertMessage("channel.nio.ssl.handshakeWrapQueueTooLong", ee.getCause());
+        }
+        Assert.assertEquals(NIO2_LIMIT + 1, getHandshakeWrapQueueLength(channel));
+    }
+
+
+    /**
+     * The completion handler based read must be throttled too.
+     */
+    @Test
+    public void testNio2CompletionHandlerReadThrottlesHandshakeWrapQueue() throws Exception {
+        SecureNio2Channel channel = createNio2Channel(ATTACK_LENGTH);
+
+        CapturingHandler<Integer> handler = new CapturingHandler<>();
+        channel.read(ByteBuffer.allocate(8192), 0, TimeUnit.MILLISECONDS, null, handler);
+        handler.await();
+
+        Assert.assertNull(handler.result);
+        Assert.assertTrue("Unexpected failure: " + handler.failure,
+                handler.failure instanceof ExecutionException);
+        assertMessage("channel.nio.ssl.handshakeWrapQueueTooLong", handler.failure.getCause());
+    }
+
+
+    /**
+     * The completion handler based scattering read must be throttled too.
+     */
+    @Test
+    public void testNio2CompletionHandlerScatteringReadThrottlesHandshakeWrapQueue() throws Exception {
+        SecureNio2Channel channel = createNio2Channel(ATTACK_LENGTH);
+
+        CapturingHandler<Long> handler = new CapturingHandler<>();
+        channel.read(new ByteBuffer[] { ByteBuffer.allocate(8192) }, 0, 1, 0, TimeUnit.MILLISECONDS,
+                null, handler);
+        handler.await();
+
+        Assert.assertNull(handler.result);
+        Assert.assertTrue("Unexpected failure: " + handler.failure,
+                handler.failure instanceof ExecutionException);
+        assertMessage("channel.nio.ssl.handshakeWrapQueueTooLong", handler.failure.getCause());
+    }
+
+
+    /**
+     * A number of NEED_WRAP reports below the limit must be tolerated.
+     */
+    @Test
+    public void testNio2ReadBelowLimit() throws Exception {
+        int count = NIO2_LIMIT / 2;
+        SecureNio2Channel channel = createNio2Channel(count);
+
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(count, getHandshakeWrapQueueLength(channel));
+    }
+
+
+    /**
+     * The queue length must accumulate across reads, otherwise the attack
+     * just needs to be spread across several network reads.
+     */
+    @Test
+    public void testNio2HandshakeWrapQueueAccumulatesAcrossReads() throws Exception {
+        int perRead = (NIO2_LIMIT / 2) + 10;
+        SecureNio2Channel channel = createNio2Channel(perRead);
+
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+
+        fillNetInBuffer(channel, perRead);
+        try {
+            channel.read(ByteBuffer.allocate(8192)).get();
+            Assert.fail("Expected an ExecutionException once the handshake wrap queue limit was exceeded");
+        } catch (ExecutionException ee) {
+            assertMessage("channel.nio.ssl.handshakeWrapQueueTooLong", ee.getCause());
+        }
+    }
+
+
+    /**
+     * Wrapping application data also wraps any queued handshake data so the
+     * queue length must be reset.
+     */
+    @Test
+    public void testNio2WriteResetsHandshakeWrapQueue() throws Exception {
+        int perRead = (NIO2_LIMIT / 2) + 10;
+        SecureNio2Channel channel = createNio2Channel(perRead);
+        channel.sc = asyncLoopback();
+
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+
+        markOutboundEmpty(channel);
+        Assert.assertEquals(16, channel.write(ByteBuffer.wrap(new byte[16])).get().intValue());
+        Assert.assertEquals(0, getHandshakeWrapQueueLength(channel));
+
+        // The same number of NEED_WRAP reports is therefore accepted again
+        fillNetInBuffer(channel, perRead);
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+    }
+
+
+    /**
+     * Same as {@link #testNio2WriteResetsHandshakeWrapQueue()} for the
+     * completion handler based write.
+     */
+    @Test
+    public void testNio2CompletionHandlerWriteResetsHandshakeWrapQueue() throws Exception {
+        int perRead = (NIO2_LIMIT / 2) + 10;
+        SecureNio2Channel channel = createNio2Channel(perRead);
+        channel.sc = asyncLoopback();
+
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+
+        CapturingHandler<Integer> handler = new CapturingHandler<>();
+        channel.write(ByteBuffer.wrap(new byte[16]), 10, TimeUnit.SECONDS, null, handler);
+        handler.await();
+        Assert.assertNull(handler.failure);
+        Assert.assertEquals(Integer.valueOf(16), handler.result);
+        Assert.assertEquals(0, getHandshakeWrapQueueLength(channel));
+
+        fillNetInBuffer(channel, perRead);
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+    }
+
+
+    /**
+     * A recycled channel must not inherit the queue length of the previous
+     * connection.
+     */
+    @Test
+    public void testNio2ResetClearsHandshakeWrapQueue() throws Exception {
+        int perRead = (NIO2_LIMIT / 2) + 10;
+        SecureNio2Channel channel = createNio2Channel(perRead);
+
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+
+        channel.reset(null, null);
+        Assert.assertEquals(0, getHandshakeWrapQueueLength(channel));
+
+        // The same number of NEED_WRAP reports is accepted on the new connection
+        channel.sslEngine = new NeedWrapSSLEngine(1);
+        setHandshakeComplete(channel);
+        fillNetInBuffer(channel, perRead);
+        Assert.assertEquals(0, channel.read(ByteBuffer.allocate(8192)).get().intValue());
+        Assert.assertEquals(perRead, getHandshakeWrapQueueLength(channel));
+    }
+
+
+    @Test
+    public void testNio2HandshakeWrapQueueLimit() throws Exception {
+        Field limit = SecureNio2Channel.class.getDeclaredField("HANDSHAKE_WRAP_QUEUE_LENGTH_LIMIT");
+        Assert.assertTrue(Modifier.isStatic(limit.getModifiers()));
+        limit.setAccessible(true);
+        Assert.assertEquals(NIO2_LIMIT, limit.getInt(null));
+    }
+
+
     // ---- Helpers ------------------------------------------------------------
 
     private SecureNioChannel createNioChannel(SSLEngine engine) throws IOException {
@@ -263,10 +461,62 @@ public class TestSecureNioChannelHandshakeWrap {
     }
 
 
+    private static void markOutboundEmpty(SecureNio2Channel channel) {
+        channel.netOutBuffer.clear();
+        channel.netOutBuffer.flip();
+    }
+
+
     private static boolean getNeedHandshakeWrap(SecureNioChannel channel) throws Exception {
         Field f = SecureNioChannel.class.getDeclaredField("needHandshakeWrap");
         f.setAccessible(true);
         return f.getBoolean(channel);
+    }
+
+
+    /*
+     * The NIO2 channel is driven without a network read: with data already in
+     * the network input buffer the read is processed straight away.
+     */
+    private static SecureNio2Channel createNio2Channel(int netInBytes) throws Exception {
+        SecureNio2Channel channel =
+                new SecureNio2Channel(new SocketBufferHandler(8192, 8192, false), new Nio2Endpoint());
+        // One byte is consumed per unwrap() so one read triggers many NEED_WRAP reports
+        channel.sslEngine = new NeedWrapSSLEngine(1);
+        setHandshakeComplete(channel);
+        fillNetInBuffer(channel, netInBytes);
+        return channel;
+    }
+
+
+    private static void setHandshakeComplete(SecureNio2Channel channel) throws Exception {
+        Field f = SecureNio2Channel.class.getDeclaredField("handshakeComplete");
+        f.setAccessible(true);
+        f.setBoolean(channel, true);
+    }
+
+
+    private static void fillNetInBuffer(SecureNio2Channel channel, int bytes) {
+        for (int i = 0; i < bytes; i++) {
+            channel.netInBuffer.put((byte) i);
+        }
+    }
+
+
+    private static int getHandshakeWrapQueueLength(SecureNio2Channel channel) throws Exception {
+        Field f = SecureNio2Channel.class.getDeclaredField("handshakeWrapQueueLength");
+        f.setAccessible(true);
+        return ((AtomicInteger) f.get(channel)).get();
+    }
+
+
+    private AsynchronousSocketChannel asyncLoopback() throws Exception {
+        asyncServer = AsynchronousServerSocketChannel.open();
+        asyncServer.bind(new InetSocketAddress(InetAddress.getByName("localhost"), 0));
+        asyncClient = AsynchronousSocketChannel.open();
+        asyncClient.connect(asyncServer.getLocalAddress()).get();
+        asyncAccepted = asyncServer.accept().get();
+        return asyncAccepted;
     }
 
 
@@ -285,6 +535,31 @@ public class TestSecureNioChannelHandshakeWrap {
             } catch (IOException ignore) {
                 // Ignore
             }
+        }
+    }
+
+
+    private static class CapturingHandler<V> implements CompletionHandler<V,Object> {
+
+        private final CountDownLatch latch = new CountDownLatch(1);
+        private volatile V result;
+        private volatile Throwable failure;
+
+        @Override
+        public void completed(V result, Object attachment) {
+            this.result = result;
+            latch.countDown();
+        }
+
+        @Override
+        public void failed(Throwable exc, Object attachment) {
+            this.failure = exc;
+            latch.countDown();
+        }
+
+        public void await() throws InterruptedException {
+            Assert.assertTrue("Timed out waiting for the completion handler",
+                    latch.await(10, TimeUnit.SECONDS));
         }
     }
 
