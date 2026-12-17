@@ -854,7 +854,7 @@ final class ApplicationDispatcher implements AsyncDispatcher, RequestDispatcher 
                 }
                 crossContext = !(context.getPath().equals(contextPath));
             }
-            wrapper = new ApplicationHttpRequest(hcurrent, context, crossContext);
+            wrapper = new ApplicationHttpRequest(hcurrent, context, crossContext, this.wrapper);
         } else {
             wrapper = new ApplicationRequest(current);
         }
